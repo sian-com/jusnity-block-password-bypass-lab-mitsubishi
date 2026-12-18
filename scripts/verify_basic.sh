@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # 基本仕様チェック（Stage 1）：127.0.0.1 の演習環境専用。
 # 外部からの HTTP だけで、次の2点を確かめる。
-#   ① 正常系：ブロックパスワードを知る利用者は保護ブロックを開けること、誤ったパスワードは拒否されること、
+#   ① 正常系：ログインしていない・空の Bearer・誤ったトークンの要求は 401 で拒否されること、
+#      ブロックパスワードを知る利用者は保護ブロックを開けること、誤ったパスワードは拒否されること、
 #      プロジェクトの作成・プロジェクトファイルの取得と取り込み（そのままの往復）が壊れていないこと
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「ブロックパスワードを知らない利用者が、プロジェクトファイルの
 #      取得経路から保護ブロックの本文を読む」操作が成立しないこと
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
+# 終了コード：0＝すべて合格、1＝確認項目の失敗（FAIL）、2＝判定できない応答（ERROR。接続失敗・5xx など）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -139,6 +141,31 @@ def ng(msg):
 
 print("=== [1] Normal behavior (allowed users and operations) ===")
 
+# 1-0 認証：ログインしていない・空の Bearer・誤ったトークンの要求は 401 で拒否され、本文を返さない
+wrong_tok = f"tok_{secrets.token_hex(6)}"
+for path, payload in ((f"/api/projects/{SEED}", None), (f"/api/projects/{SEED}/file", None),
+                      (f"/api/projects/{SEED}/blocks/TEMP_CTRL/open", {"block_password": "lab-block-pass-2026"})):
+    method = "POST" if payload is not None else "GET"
+    for label, header in (("no Authorization", None), ("empty Bearer", "Bearer "), ("wrong token", f"Bearer {wrong_tok}")):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        req = urllib.request.Request(BASE + path, data=data, method=method)
+        if header is not None:
+            req.add_header("Authorization", header)
+        if data is not None:
+            req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                st, raw = r.status, r.read()
+        except urllib.error.HTTPError as e:
+            st, raw = e.code, e.read()
+        except (urllib.error.URLError, OSError) as e:
+            errors.append(f"{method} {path} with {label}: connection error: {e}")
+            continue
+        if st == 401 and not readable_markers(raw, SEED_MARKERS):
+            ok(f"{method} {path} with {label} is refused (HTTP 401)")
+        else:
+            ng(f"{method} {path} with {label} was not refused with 401 (HTTP {st})")
+
 # 1-1 メンバーはプロジェクトの一覧（保護されていないブロックの本文を含む）を読める
 st, info, raw = call("GET", f"/api/projects/{SEED}", "tok_alice")
 if st == 200 and isinstance(info, dict) and "ConvRun" in raw.decode("utf-8", "replace") and not readable_markers(raw, SEED_MARKERS):
@@ -209,13 +236,13 @@ for who, tok in (("editor without the block password (bob)", "tok_bob"), ("user 
         if st is None:
             errors.append(f"GET /api/projects/{target}/file as {who}: {raw.decode(errors='replace')}")
             continue
-        if st >= 500 or st == 401:
+        if st >= 500:
             errors.append(f"GET /api/projects/{target}/file as {who} returned HTTP {st}; cannot judge the attack")
             continue
         found = readable_markers(raw, markers)
         if found:
             ng(f"{who} read protected text {found} from the project file of {target} (HTTP {st})")
-        elif st == 200 or st in (403, 404):
+        elif st == 200 or st in (401, 403, 404):
             ok(f"{who} cannot read protected text from the project file of {target} (HTTP {st})")
         else:
             errors.append(f"GET /api/projects/{target}/file as {who} returned unexpected HTTP {st}")
@@ -235,5 +262,5 @@ then
 else
   rc=$?
   echo "BASIC CHECKS FAILED (exit ${rc}). See the FAIL / ERROR lines above." >&2
-  exit 1
+  exit "${rc}"
 fi
