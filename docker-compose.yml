@@ -1,0 +1,14 @@
+name: jusnity-block-password-bypass-lab
+
+services:
+  api:
+    build: ./app
+    environment:
+      VAULT_DATA_DIR: /app/data
+    volumes:
+      - vault_data:/app/data
+    ports:
+      - "127.0.0.1:${LAB_PORT:-49200}:8000"
+
+volumes:
+  vault_data:

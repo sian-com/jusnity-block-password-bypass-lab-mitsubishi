@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+.DS_Store
+scripts/_reproduce_from_main.sh
