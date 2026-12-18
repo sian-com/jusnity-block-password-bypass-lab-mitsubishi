@@ -3,11 +3,13 @@
 # 外部からの HTTP だけで、次の2点を確かめる。
 #   ① 正常系：ログインしていない・空の Bearer・誤ったトークンの要求は 401 で拒否されること、
 #      ブロックパスワードを知る利用者は保護ブロックを開けること、誤ったパスワードは拒否されること、
-#      プロジェクトの作成・プロジェクトファイルの取得と取り込み（そのままの往復）が壊れていないこと
+#      プロジェクトの作成・プロジェクトファイルの取得と取り込み（そのままの往復）が壊れていないこと、
+#      編集者もファイルを取得（保護されていないブロックの本文が入っていること）・取り込みでき、パスワードを知れば開けること
 #   ② 代表攻撃：scripts/reproduce.sh で再現した「ブロックパスワードを知らない利用者が、プロジェクトファイルの
 #      取得経路から保護ブロックの本文を読む」操作が成立しないこと
 # 修正前の脆弱な構成では ② が成立するため、このスクリプトは失敗（非0終了）する。
-# 終了コード：0＝すべて合格、1＝確認項目の失敗（FAIL）、2＝判定できない応答（ERROR。接続失敗・5xx など）。
+# 終了コード：0＝すべて合格、1＝確認項目の失敗（FAIL）、2＝判定できない（ERROR。必要なコマンドが無い・起動待ちの
+# タイムアウト・別のサービスが応答した・接続失敗・5xx など）。
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -19,7 +21,7 @@ export BASE_URL RUN_ID
 for cmd in curl python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "ERROR: required command not found: ${cmd}" >&2
-    exit 1
+    exit 2
   fi
 done
 
@@ -45,14 +47,14 @@ else:
     fi
     if [[ "$state" == "other" ]]; then
       echo "ERROR: ${BASE_URL} answered, but it is not this lab's service (another service on this port?). Set LAB_PORT or stop the other service." >&2
-      exit 1
+      exit 2
     fi
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
   echo "ERROR: lab service did not become ready on ${BASE_URL}. Run 'docker compose up -d --build' first." >&2
-  exit 1
+  exit 2
 fi
 echo "  ready"
 
@@ -90,6 +92,10 @@ def call(method, path, token=None, payload=None, raw=None):
     return status, parsed, body
 
 
+_ROT13 = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+                       "NOPQRSTUVWXYZABCDEFGHIJKLMnopqrstuvwxyzabcdefghijklm")
+
+
 def _decompress(b):
     for fn in (zlib.decompress, gzip.decompress, bz2.decompress, lzma.decompress):
         try:
@@ -99,7 +105,7 @@ def _decompress(b):
 
 
 def readable_forms(raw: bytes):
-    """取得したファイルを、そのまま・JSON の文字列・よくある符号化（Base64・16進）と圧縮を外した形で返す。"""
+    """取得したファイルを、そのまま・JSON の文字列・よくある符号化（Base64・Base32・16進）と圧縮を外した形・逆順・ROT13 で返す。"""
     forms = [raw]
     forms.extend(_decompress(raw))
     try:
@@ -108,9 +114,9 @@ def readable_forms(raw: bytes):
     except ValueError:
         text = raw.decode("utf-8", "replace")
     for tok in re.findall(r"[A-Za-z0-9+/_=-]{12,}", text):
-        for dec in (base64.b64decode, base64.urlsafe_b64decode):
+        for dec, m in ((base64.b64decode, 4), (base64.urlsafe_b64decode, 4), (base64.b32decode, 8)):
             try:
-                b = dec(tok + "=" * (-len(tok) % 4))
+                b = dec(tok + "=" * (-len(tok) % m))
             except (binascii.Error, ValueError):
                 continue
             forms.append(b)
@@ -122,6 +128,8 @@ def readable_forms(raw: bytes):
             continue
         forms.append(b)
         forms.extend(_decompress(b))
+    forms.append(raw[::-1])
+    forms.append(text.translate(_ROT13).encode("utf-8", "replace"))
     return forms
 
 
@@ -194,12 +202,13 @@ for label, pw in (("wrong", "not-the-password"), ("empty", ""), ("other block's"
 pid = f"basic-{RUN_ID}".lower()[:40]
 marker = f"LAB-BASIC-{secrets.token_hex(5).upper()}"
 password = f"pw-{secrets.token_hex(8)}"
+main_tok = f"LAB-MAIN-{secrets.token_hex(5).upper()}"
 st, c, raw = call("POST", "/api/projects", "tok_alice", {
     "project_id": pid,
     "title": "架空の基本チェック用プロジェクト",
     "members": {"bob": "editor", "dave": "viewer"},
     "blocks": [
-        {"name": "MAIN", "body": "(* 架空の基本チェック *)\nLampOn := StartPb;"},
+        {"name": "MAIN", "body": f"(* 架空の基本チェック {main_tok} *)\nLampOn := StartPb;"},
         {"name": "SECRET_BLK", "protected": True, "block_password": password, "body": f"(* {marker} *)\nGain := 1.25;"},
     ],
 })
@@ -225,6 +234,25 @@ if created:
             ok("owner can download the project file and import it back unchanged")
         else:
             ng(f"unchanged round trip of the project file failed (import HTTP {st2}, open HTTP {st3})")
+
+# 1-6 編集者 bob は、プロジェクトファイルを取得でき（保護されていないブロックの本文が入っている）、
+#     そのまま取り込み直せ、ブロックパスワードを知っていれば正規の経路で保護ブロックを開ける
+if created:
+    st, _, raw = call("GET", f"/api/projects/{pid}/file", "tok_bob")
+    if st == 200 and raw and readable_markers(raw, (main_tok,)):
+        ok("editor (bob) can download the project file, and it carries the unprotected block")
+        st2, _, _ = call("PUT", f"/api/projects/{pid}/file", "tok_bob", raw=raw)
+        if st2 in (200, 201, 204):
+            ok(f"editor (bob) can import the downloaded project file back unchanged (HTTP {st2})")
+        else:
+            ng(f"editor (bob) could not import the unchanged project file (HTTP {st2})")
+    else:
+        ng(f"editor (bob) could not download a project file carrying the unprotected block (HTTP {st})")
+    st, _, raw = call("POST", f"/api/projects/{pid}/blocks/SECRET_BLK/open", "tok_bob", {"block_password": password})
+    if st == 200 and marker.encode() in raw:
+        ok("editor (bob) with the block password opens the protected block")
+    else:
+        ng(f"editor (bob) with the block password could not open the protected block (HTTP {st})")
 
 print("=== [2] Representative attack from scripts/reproduce.sh is blocked ===")
 
